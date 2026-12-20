@@ -364,6 +364,7 @@
 * Moved event collection from isOpen() to handleEvent() aka DefWindowProc
 * Added linking helper wsg++.exe 
 * Added ws::Socket within winsimple-network.hpp
+* Added ws::Round::drawTo(ws::Window) and ws::Round::drawTo(ws::Texture) - These are much faster at drawing than the GDI+ draw path is able to do. 
 
 
 # New major features to be added. 

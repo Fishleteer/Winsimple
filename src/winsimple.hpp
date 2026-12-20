@@ -1345,6 +1345,8 @@ namespace ws
 
 		// Draws an ellipse filled and outlined.
 		virtual void draw(Gdiplus::Graphics* canvas) override;
+		void drawTo(ws::Texture &dest);
+		void drawTo(ws::Window &window);
 
 		// Integer overload for contains.
 		bool contains(int px, int py);
@@ -4390,6 +4392,55 @@ namespace ws
 
 		canvas->DrawEllipse(&borderPen, 0.0f, 0.0f, static_cast<Gdiplus::REAL>(width), static_cast<Gdiplus::REAL>(height));
 		canvas->FillEllipse(&fillBrush, 0.0f, 0.0f, static_cast<Gdiplus::REAL>(width), static_cast<Gdiplus::REAL>(height));
+	}
+	
+	void Round::drawTo(ws::Texture &dest)
+	{
+		if(!dest.isFastDIB()) return;
+		const int bufferWidth  = dest.getSize().x;
+		const int bufferHeight = dest.getSize().y;
+
+		const float radiusX = width  * 0.5f * scale.x;
+		const float radiusY = height * 0.5f * scale.y;
+		const float centerX = x - origin.x * scale.x + radiusX;
+		const float centerY = y - origin.y * scale.y + radiusY;
+
+		// quit on broken numbers, empty circles and circles entirely off screen
+		if (!std::isfinite(centerX) || !std::isfinite(centerY) ||
+			!std::isfinite(radiusX) || !std::isfinite(radiusY)) return;
+		if (radiusX <= 0 || radiusY <= 0) return;
+		if (centerX + radiusX < 0 || centerX - radiusX > bufferWidth ||
+			centerY + radiusY < 0 || centerY - radiusY > bufferHeight) return;
+
+		GdiFlush(); // finish batched GDI calls before touching the pixels
+		auto* pixels = static_cast<std::uint32_t*>(dest.getBITS());
+		const std::uint32_t color = m_fillColor.GetValue() | 0xFF000000u;
+
+		// first row to color, and one past the last
+		const int firstRow = (int)std::clamp(std::ceil(centerY - radiusY - 0.5f), 0.0f, (float)bufferHeight);
+		const int endRow   = (int)std::clamp(std::floor(centerY + radiusY - 0.5f) + 1.0f, 0.0f, (float)bufferHeight);
+
+		for (int row = firstRow; row < endRow; ++row) {
+			// -1 at the top of the circle, 0 in the middle, 1 at the bottom
+			const float heightFromCenter = (row + 0.5f - centerY) / radiusY;
+			const float halfLineWidth = radiusX * std::sqrt(std::max(0.0f, 1.0f - heightFromCenter * heightFromCenter));
+
+			// first column to color, and one past the last
+			const int firstColumn = (int)std::clamp(std::ceil(centerX - halfLineWidth - 0.5f), 0.0f, (float)bufferWidth);
+			const int endColumn   = (int)std::clamp(std::floor(centerX + halfLineWidth - 0.5f) + 1.0f, 0.0f, (float)bufferWidth);
+
+			if (endColumn > firstColumn) {
+				std::uint32_t* lineStart = pixels + (size_t)row * bufferWidth + firstColumn;
+				std::fill_n(lineStart, endColumn - firstColumn, color);
+			}
+		}
+
+	}
+	void Round::drawTo(ws::Window &window)
+	{
+		if(!window.canvas) return;
+		window.canvas->Flush(Gdiplus::FlushIntentionSync);
+		drawTo(window.backBuffer);
 	}
 
 	// Integer overload for contains.

@@ -91,6 +91,23 @@ namespace ws
         void add(ws::IntRect r);
     };
 
+	ws::IntRect Shift(ShiftData &shift);
+    
+	
+	//////////////////	
+
+	#ifdef WINSIMPLE_ANIMATION_IMPL
+
+	void ShiftData::add(int left, int top, int width, int height)
+	{
+		rect.push_back({left, top, width, height});
+	}
+
+	void ShiftData::add(ws::IntRect r)
+	{
+		add(r.left, r.top, r.width, r.height);
+	}
+
     ws::IntRect Shift(ShiftData &shift)
     {
         if(shift.start && !shift.ended)
@@ -120,21 +137,6 @@ namespace ws
 
         return shift.rect[shift.currentframe];
     }
-	
-	//////////////////	
-
-	#ifdef WINSIMPLE_ANIMATION_IMPL
-
-	void ShiftData::add(int left, int top, int width, int height)
-	{
-		rect.push_back({left, top, width, height});
-	}
-
-	void ShiftData::add(ws::IntRect r)
-	{
-		add(r.left, r.top, r.width, r.height);
-	}
-
 	
 	GIF::GIF()
 	{

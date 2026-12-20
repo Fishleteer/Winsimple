@@ -26,10 +26,10 @@ namespace ws
 	{
 		public:
 		
-		Socket();
+		Socket(int family = AF_INET6);
 		~Socket();
-		explicit Socket(SOCKET s) : m_sock(s){}
-
+		explicit Socket(SOCKET s);
+		
 		Socket(Socket&& o) noexcept; 
 		Socket& operator=(Socket&& o) noexcept; 
 		Socket(const Socket&) = delete;
@@ -53,7 +53,6 @@ namespace ws
 		SOCKET getHandle();
 		
 		
-		bool setReuseIp(bool on = true);
 		bool setBlocking(bool on = true);
 		bool listen(int maximumConnects = SOMAXCONN);
 		bool bind(const std::string &ip,uint16_t port);
@@ -67,27 +66,39 @@ namespace ws
 		std::string getPeerIP();
 		std::string getPeerPort();
 		
+		bool setIPV6Only(bool on = true);
+		int getFamily();
 		
 		private:
 		void close();
-		bool toIP(const std::string &name,std::string &address);
 
-		static bool sockAddrInfo(SOCKET s, bool peer, sockaddr_in& out)
+		static bool sockAddrInfo(SOCKET s, bool peer, sockaddr_storage& out,int& outLength)
 		{
-			int len = sizeof(out);
+			outLength = sizeof(out);
 			return (peer ? 
-			::getpeername(s, reinterpret_cast<sockaddr*>(&out), &len)
+			::getpeername(s, reinterpret_cast<sockaddr*>(&out), &outLength)
 			: 
-			::getsockname(s, reinterpret_cast<sockaddr*>(&out), &len)) == 0;
+			::getsockname(s, reinterpret_cast<sockaddr*>(&out), &outLength)) == 0;
 		}
-
-		static std::string ipString(const sockaddr_in& a)
-		{
-			char buf[INET_ADDRSTRLEN] = {};
-			if(!inet_ntop(AF_INET, &a.sin_addr, buf, sizeof(buf))) return {};
-			return buf;
-		}		
 		
+		//get the ip and port from the given ip string.
+		static bool hostAndService(const sockaddr_storage& a, int len, std::string& host, std::string& port)
+		{
+			char h[NI_MAXHOST] = {};   // 1025 on windows
+			char s[NI_MAXSERV] = {};   // 32
+			int rc = ::getnameinfo(
+				reinterpret_cast<const sockaddr*>(&a), len,
+				h,sizeof(h),
+				s,sizeof(s),
+				NI_NUMERICHOST | NI_NUMERICSERV);
+			if(rc != 0) return false;
+			host = h;
+			port = s;
+			return true;
+		}		
+
+		
+		int m_family = AF_INET6;
 		Role m_role = Role::None;
 		SOCKET m_sock = INVALID_SOCKET;
 	};
@@ -95,7 +106,7 @@ namespace ws
 
 	#ifdef WINSIMPLE_NETWORK_IMPL
 	
-	WinsockInit winsockInit;
+	inline WinsockInit winsockInit;
 	
 	WinsockInit::WinsockInit() 
 	{
@@ -108,14 +119,29 @@ namespace ws
 	{ WSACleanup(); }	
 	
 	
-	Socket::Socket()
-	{m_sock = ::socket(AF_INET,SOCK_STREAM,IPPROTO_TCP);setReuseIp();}
+	Socket::Socket(int family) : m_family(family)
+	{
+		m_sock = ::socket(family,SOCK_STREAM,IPPROTO_TCP);
+		if(m_sock == INVALID_SOCKET)
+			std::cerr << "\nWinsimple Error: socket() failed: " << WSAGetLastError() << "\n";
+		else			
+			setIPV6Only(false);
+	}	
+
+	Socket::Socket(SOCKET s) : m_sock(s)
+	{
+		sockaddr_storage a{};
+		int len = sizeof(a);
+		//get the local address data of the socket.
+		if(::getsockname(s, reinterpret_cast<sockaddr*>(&a), &len) == 0)
+			m_family = a.ss_family;
+	}
 	
 	Socket::~Socket()
 	{close();}
 
-	Socket::Socket(Socket&& o) noexcept : m_sock(o.m_sock),m_role(o.m_role)
-	{ o.m_sock = INVALID_SOCKET; o.m_role = Role::None;}
+	Socket::Socket(Socket&& o) noexcept : m_family(o.m_family),m_role(o.m_role),m_sock(o.m_sock)
+	{ o.m_family = AF_INET6; o.m_role = Role::None; o.m_sock = INVALID_SOCKET;}
 
 	Socket& Socket::operator=(Socket&& o) noexcept 
 	{
@@ -124,6 +150,8 @@ namespace ws
 			close(); 
 			m_sock = o.m_sock;
 			m_role = o.m_role;
+			m_family = o.m_family;
+			o.m_family = AF_INET6;
 			o.m_sock = INVALID_SOCKET;
 			o.m_role = Role::None;
 		}
@@ -132,30 +160,57 @@ namespace ws
 	
 	
 	
-	bool Socket::bind(const std::string &ip,uint16_t port)
+	bool Socket::bind(const std::string& host,uint16_t port)
 	{
-		std::string ipa = "";
-		if(!toIP(ip,ipa))
+		addrinfo hints{};
+		hints.ai_family = m_family;
+		hints.ai_socktype = SOCK_STREAM;
+		hints.ai_protocol = IPPROTO_TCP;
+		hints.ai_flags = AI_PASSIVE; 
+		
+		addrinfo* res = nullptr;
+		std::string p = std::to_string(port);
+		
+		if(::getaddrinfo(host.empty() ? nullptr : host.c_str(),p.c_str(),&hints,&res) != 0)
 			return false;
-		sockaddr_in hint{};
-		hint.sin_family = AF_INET;
-		hint.sin_port = htons(port);
-		if(inet_pton(AF_INET,ipa.c_str(),&hint.sin_addr) != 1) return false;
-		return ::bind(m_sock,reinterpret_cast<sockaddr*>(&hint),sizeof(hint)) == 0;
+		
+		bool ok = false;
+		for(addrinfo* a = res;a;a = a->ai_next)
+		{
+			if(::bind(m_sock,a->ai_addr,static_cast<int>(a->ai_addrlen)) == 0)
+			{
+				ok = true;
+				break;
+			}
+		}
+		freeaddrinfo(res);
+		return ok;
 	}
 	
-	bool Socket::connect(const std::string &ip,uint16_t port)
+	bool Socket::connect(const std::string& host, uint16_t port)
 	{
-		std::string ipa = "";
-		if(!toIP(ip,ipa))
+		addrinfo hints{};
+		hints.ai_family = m_family;
+		hints.ai_socktype = SOCK_STREAM;
+		hints.ai_protocol = IPPROTO_TCP;
+
+		addrinfo* res = nullptr;
+		std::string p = std::to_string(port);
+		if(::getaddrinfo(host.c_str(),p.c_str(),&hints,&res) != 0)
 			return false;
-		sockaddr_in hint{};
-		hint.sin_family = AF_INET;
-		hint.sin_port = htons(port);
-		if(inet_pton(AF_INET,ipa.c_str(),&hint.sin_addr) != 1) return false;
-		if(::connect(m_sock,reinterpret_cast<sockaddr*>(&hint),sizeof(hint)) != 0) return false;
-		m_role = Role::Connection;
-		return true;
+
+		bool ok = false;
+		for(addrinfo* a = res; a; a = a->ai_next) 
+		{
+			if(::connect(m_sock,a->ai_addr,static_cast<int>(a->ai_addrlen)) == 0) 
+			{ 
+				ok = true; 
+				break; 
+			}
+		}
+		freeaddrinfo(res);
+		if(ok) m_role = Role::Connection;
+		return ok;
 	}
 	
 	bool Socket::listen(int maximumConnects)
@@ -186,12 +241,6 @@ namespace ws
 		return ioctlsocket(m_sock,FIONBIO,&v) == 0;
 	}
 
-    bool Socket::setReuseIp(bool on) 
-	{
-        BOOL v = on ? TRUE : FALSE;
-        return setsockopt(m_sock,SOL_SOCKET,SO_REUSEADDR,reinterpret_cast<const char*>(&v),sizeof(v)) == 0;
-    }
-
 	int Socket::sendData(const void* data,int len)
 	{return ::send(m_sock,static_cast<const char*>(data),len,0);}
 	
@@ -206,40 +255,6 @@ namespace ws
 		m_role = Role::None;
 	}
 	
-	bool Socket::toIP(const std::string &name,std::string &address)
-	{
-		addrinfo hints = {};
-		hints.ai_family = AF_INET;
-		hints.ai_socktype = SOCK_STREAM;
-		
-		addrinfo* result = nullptr;
-		int status = getaddrinfo(name.c_str(),nullptr,&hints,&result);
-		if(status != 0)
-			return false;
-		
-		for(addrinfo* ptr = result; ptr != nullptr; ptr = ptr->ai_next) 
-		{
-			//only IPv4 allowed for now. I will fix this later.
-			char ipString[INET6_ADDRSTRLEN] = { 0 };
-			void* addrPtr = nullptr;
-			std::string ipVersion;			
-			
-			if(ptr->ai_family == AF_INET)
-			{
-				sockaddr_in* ipv4 = reinterpret_cast<sockaddr_in*>(ptr->ai_addr);
-				addrPtr = &(ipv4->sin_addr);
-				ipVersion = "IPv4";				
-			}
-	
-			if(addrPtr != nullptr) 
-			{
-				inet_ntop(ptr->ai_family, addrPtr, ipString, sizeof(ipString));
-				address = ipString;
-				return true; 
-			}	
-		}
-		return false;
-	}
 	
 	ws::Socket::Event Socket::pollEvent()
 	{
@@ -267,25 +282,45 @@ namespace ws
 	
 	std::string Socket::getIP()
 	{
-		sockaddr_in a{}; 
-		return sockAddrInfo(m_sock, false, a) ? ipString(a) : std::string{};	
+		sockaddr_storage a{}; int len = 0;
+		std::string h,p;//h for host. p for port.
+		return (sockAddrInfo(m_sock, false, a, len) && hostAndService(a, len, h, p)) ? h : std::string{};
 	}
+
 	std::string Socket::getPort()
 	{
-		sockaddr_in a{}; 
-		return sockAddrInfo(m_sock, false, a) ? std::to_string(ntohs(a.sin_port)) : std::string{};;	
+		sockaddr_storage a{}; int len = 0;
+		std::string h, p;
+		return (sockAddrInfo(m_sock, false, a, len) && hostAndService(a, len, h, p)) ? p : std::string{};
 	}
+
 	std::string Socket::getPeerIP()
 	{
-		sockaddr_in a{}; 
-		return sockAddrInfo(m_sock, true, a) ? ipString(a) : std::string{};	
+		sockaddr_storage a{}; int len = 0;
+		std::string h, p;
+		return (sockAddrInfo(m_sock, true, a, len) && hostAndService(a, len, h, p)) ? h : std::string{};
 	}
+
 	std::string Socket::getPeerPort()
 	{
-		sockaddr_in a{}; 
-		return sockAddrInfo(m_sock, true, a) ? std::to_string(ntohs(a.sin_port)) : std::string{};;	
+		sockaddr_storage a{}; int len = 0;
+		std::string h, p;
+		return (sockAddrInfo(m_sock, true, a, len) && hostAndService(a, len, h, p)) ? p : std::string{};
 	}
 	
+	bool Socket::setIPV6Only(bool on)
+	{
+		if(m_sock == INVALID_SOCKET || m_family != AF_INET6)
+			return false;
+		
+		BOOL v = on ? TRUE : FALSE;
+		return ::setsockopt(m_sock, IPPROTO_IPV6, IPV6_V6ONLY,reinterpret_cast<const char*>(&v), sizeof(v)) == 0;
+	}
+
+	int Socket::getFamily()
+	{return m_family;}
+	
+
 	
 	#endif
 }
